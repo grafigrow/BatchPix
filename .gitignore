@@ -1,0 +1,18 @@
+# Build artifacts & private keygen batches
+dist/
+build/
+*.exe
+*.zip
+*.msix
+*.pdb
+*.tmp
+*.bak
+*PRO-KEYS*.txt
+
+# IDE
+.vs/
+bin/
+obj/
+*.user
+*.suo
+__pycache__/
