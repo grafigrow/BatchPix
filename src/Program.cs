@@ -216,9 +216,11 @@ namespace BatchPix
                 AppSettings clampedSettings = SettingsStore.Load(badIni);
                 bool settingsClampOk = clampedSettings.DefaultQuality == 100;
 
-                // 4. Pro License HMAC sign & verify
+                // 4. Pro License HMAC + Gumroad activation dispatch check
                 string key = ProLicense.GenerateKey("gumroad-001");
-                bool licOk = ProLicense.VerifyKey(key) && !ProLicense.VerifyKey("BPPRO-0000-1111-BADTAG");
+                bool licOk = ProLicense.VerifyKey(key)
+                          && !ProLicense.VerifyKey("BPPRO-0000-1111-BADTAG")
+                          && !ProLicense.VerifyGumroadProof("DUMMY-KEY-1234", "000000");
 
                 Console.WriteLine("SELFTEST webp_resize_watermark_rename=" + webpWriteOk + " (" + rWebp.OutputBytes + " B)");
                 Console.WriteLine("SELFTEST webp_decode_and_crop_jpeg=" + webpDecodeAndCropOk + " (" + rJpg.OutW + "x" + rJpg.OutH + ")");

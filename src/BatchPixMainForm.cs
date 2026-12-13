@@ -481,9 +481,9 @@ namespace BatchPix
                 bAct.Location = new Point(S(342), S(251));
                 bAct.Click += (s, e) => ActivatePro();
 
-                Button bGet = MakeBtn("Get Pro Key ($2.99)", Color.FromArgb(236, 72, 153), Color.White, S(195), S(32));
+                Button bGet = MakeBtn("Get Pro Key ($2.99 on Gumroad)", Color.FromArgb(236, 72, 153), Color.White, S(230), S(32));
                 bGet.Location = new Point(S(522), S(251));
-                bGet.Click += (s, e) => { try { Process.Start("https://grafigrow.github.io/BatchPix/"); } catch { } };
+                bGet.Click += (s, e) => { try { Process.Start("https://fizzy45.gumroad.com/l/yfuzph"); } catch { } };
                 card.Controls.AddRange(new Control[] { txtProKey, bAct, bGet });
             }
             else
@@ -494,18 +494,40 @@ namespace BatchPix
 
         private void ActivatePro()
         {
+#if !STORE_EDITION
             string k = txtProKey.Text.Trim();
-            if (ProLicense.VerifyKey(k))
+            lblStatus.Text = "Verifying BatchPix Pro license key...";
+            new Thread(() =>
             {
-                settings.ProLicenseKey = k.ToUpperInvariant();
-                SettingsStore.Save(settings, settingsPath);
-                UpdateBadgeState();
-                MessageBox.Show(this, "BatchPix Pro activated! Unlimited batch sizes, Watermarks, Social Presets, and Bulk Rename are unlocked.", "BatchPix Pro", MessageBoxButtons.OK, MessageBoxIcon.Information);
-            }
-            else
-            {
-                MessageBox.Show(this, "Invalid license key. Expected BPPRO-XXXX-XXXX-XXXXXX.", "BatchPix Pro", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
+                string normKey, proof, err;
+                bool ok = ProLicense.TryActivateLicense(k, out normKey, out proof, out err);
+                if (!isClosing && !IsDisposed && IsHandleCreated)
+                {
+                    try
+                    {
+                        BeginInvoke((Action)(() =>
+                        {
+                            if (isClosing) return;
+                            if (ok)
+                            {
+                                settings.ProLicenseKey = normKey;
+                                settings.ProActivationProof = proof;
+                                SettingsStore.Save(settings, settingsPath);
+                                UpdateBadgeState();
+                                lblStatus.Text = "BatchPix Pro activated! All Pro features unlocked offline.";
+                                MessageBox.Show(this, "BatchPix Pro activated! Unlimited batch sizes, Watermarks, Social Presets, and Bulk Rename are unlocked.", "BatchPix Pro", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                            }
+                            else
+                            {
+                                lblStatus.Text = "License activation failed.";
+                                MessageBox.Show(this, err, "BatchPix Pro", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                            }
+                        }));
+                    }
+                    catch { }
+                }
+            }) { IsBackground = true }.Start();
+#endif
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
