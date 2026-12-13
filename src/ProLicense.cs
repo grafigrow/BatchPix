@@ -90,22 +90,25 @@ namespace BatchPix
             string path = string.IsNullOrEmpty(customPath) ? GetSettingsPath() : customPath;
             try
             {
-                if (!File.Exists(path)) return s;
-                foreach (string line in File.ReadAllLines(path, Encoding.UTF8))
+                if (File.Exists(path))
                 {
-                    int eq = line.IndexOf('=');
-                    if (eq <= 0) continue;
-                    string k = line.Substring(0, eq).Trim();
-                    string v = line.Substring(eq + 1).Trim();
-                    if (k == "ProLicenseKey") s.ProLicenseKey = v;
-                    else if (k == "DefaultQuality") int.TryParse(v, out s.DefaultQuality);
-                    else if (k == "StripMetadata") bool.TryParse(v, out s.StripMetadata);
-                    else if (k == "AutoOrient") bool.TryParse(v, out s.AutoOrient);
-                    else if (k == "UseMultiCore") bool.TryParse(v, out s.UseMultiCore);
-                    else if (k == "WhiteAlphaBackground") bool.TryParse(v, out s.WhiteAlphaBackground);
+                    foreach (string line in File.ReadAllLines(path, Encoding.UTF8))
+                    {
+                        int eq = line.IndexOf('=');
+                        if (eq <= 0) continue;
+                        string k = line.Substring(0, eq).Trim();
+                        string v = line.Substring(eq + 1).Trim();
+                        if (k == "ProLicenseKey") s.ProLicenseKey = v;
+                        else if (k == "DefaultQuality") int.TryParse(v, out s.DefaultQuality);
+                        else if (k == "StripMetadata") bool.TryParse(v, out s.StripMetadata);
+                        else if (k == "AutoOrient") bool.TryParse(v, out s.AutoOrient);
+                        else if (k == "UseMultiCore") bool.TryParse(v, out s.UseMultiCore);
+                        else if (k == "WhiteAlphaBackground") bool.TryParse(v, out s.WhiteAlphaBackground);
+                    }
                 }
             }
             catch { }
+            s.DefaultQuality = Math.Max(10, Math.Min(100, s.DefaultQuality));
             return s;
         }
 

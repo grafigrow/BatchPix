@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
@@ -96,6 +97,9 @@ namespace BatchPix
         private static extern IntPtr WebPDecodeBGRA(byte[] data, UIntPtr dataSize, out int width, out int height);
 
         [DllImport("libwebp.dll", CallingConvention = CallingConvention.Cdecl)]
+        private static extern int WebPGetInfo(byte[] data, UIntPtr dataSize, out int width, out int height);
+
+        [DllImport("libwebp.dll", CallingConvention = CallingConvention.Cdecl)]
         private static extern void WebPFree(IntPtr ptr);
 
         public static string FormatBytes(long bytes)
@@ -156,6 +160,56 @@ namespace BatchPix
                 catch { try { File.Delete(tmp); } catch { } }
             }
             return destPath;
+        }
+
+        public static string GetImageDimensionsFast(string path)
+        {
+            try
+            {
+                string ext = (Path.GetExtension(path) ?? "").ToLowerInvariant();
+                if (ext == ".webp")
+                {
+                    EnsureWebpLoaded();
+                    byte[] hdr;
+                    using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    {
+                        int readLen = (int)Math.Min(65536L, fs.Length);
+                        hdr = new byte[readLen];
+                        int off = 0;
+                        while (off < readLen)
+                        {
+                            int n = fs.Read(hdr, off, readLen - off);
+                            if (n <= 0) break;
+                            off += n;
+                        }
+                    }
+                    int w, h;
+                    if (WebPGetInfo(hdr, (UIntPtr)hdr.Length, out w, out h) != 0 && w > 0 && h > 0)
+                        return w + " × " + h;
+                    return "-";
+                }
+
+                using (FileStream fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (Image img = Image.FromStream(fs, false, false))
+                {
+                    int w = img.Width;
+                    int h = img.Height;
+                    if (Array.IndexOf(img.PropertyIdList, 0x0112) >= 0)
+                    {
+                        PropertyItem pi = img.GetPropertyItem(0x0112);
+                        if (pi != null && pi.Value != null && pi.Value.Length >= 2)
+                        {
+                            int orient = BitConverter.ToUInt16(pi.Value, 0);
+                            if (orient >= 5 && orient <= 8) { int tmp = w; w = h; h = tmp; }
+                        }
+                    }
+                    return w + " × " + h;
+                }
+            }
+            catch
+            {
+                return "-";
+            }
         }
 
         public static Bitmap LoadBitmapAny(string path, bool autoOrient)
@@ -249,7 +303,44 @@ namespace BatchPix
             }
         }
 
-        public static ImageProcessResult ProcessSingleImage(string inputPath, int sequenceIndex, BatchJobOptions opts, Bitmap cachedLogo)
+        public static List<string> ResolveBatchOutputPaths(IList<string> inputPaths, BatchJobOptions opts)
+        {
+            List<string> resolved = new List<string>(inputPaths.Count);
+            HashSet<string> usedInBatch = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < inputPaths.Count; i++)
+            {
+                string inputPath = inputPaths[i];
+                FileInfo fi = new FileInfo(inputPath);
+                OutputFormat targetFmt = ResolveOutputFormat(inputPath, opts.Format);
+                string ext = GetExtensionForFormat(targetFmt);
+                string outDir = string.IsNullOrEmpty(opts.OutputFolder)
+                    ? Path.Combine(fi.DirectoryName, "BatchPix_Out")
+                    : opts.OutputFolder;
+
+                int w = opts.TargetWidth;
+                int h = opts.TargetHeight;
+                if (opts.RenamePattern != null && (opts.RenamePattern.Contains("{width}") || opts.RenamePattern.Contains("{height}")))
+                {
+                    // Actual exact pixel size after EXIF orient / FitMax will be finalized per-image if needed;
+                    // use sequence + base name uniqueness reservation here if pattern doesn't guarantee uniqueness
+                }
+
+                string baseName = BuildOutputBaseName(Path.GetFileNameWithoutExtension(inputPath), i, w, h, opts);
+                string fullInput = Path.GetFullPath(inputPath);
+                string candidate = Path.Combine(outDir, baseName + ext);
+                int suffix = 2;
+                while (usedInBatch.Contains(candidate) || string.Equals(Path.GetFullPath(candidate), fullInput, StringComparison.OrdinalIgnoreCase))
+                {
+                    candidate = Path.Combine(outDir, baseName + "_" + suffix + ext);
+                    suffix++;
+                }
+                usedInBatch.Add(candidate);
+                resolved.Add(candidate);
+            }
+            return resolved;
+        }
+
+        public static ImageProcessResult ProcessSingleImage(string inputPath, int sequenceIndex, BatchJobOptions opts, Bitmap cachedLogo, string preReservedOutputPath = null)
         {
             FileInfo fi = new FileInfo(inputPath);
             using (Bitmap orig = LoadBitmapAny(inputPath, opts.AutoOrient))
@@ -276,7 +367,9 @@ namespace BatchPix
                     {
                         try
                         {
-                            using (Image rawImg = Image.FromFile(inputPath))
+                            byte[] rawBytes = File.ReadAllBytes(inputPath);
+                            using (MemoryStream ms = new MemoryStream(rawBytes))
+                            using (Image rawImg = Image.FromStream(ms, false, false))
                             {
                                 CopyPropertyItems(rawImg, canvas);
                             }
@@ -290,8 +383,28 @@ namespace BatchPix
                     Directory.CreateDirectory(outDir);
 
                     string ext = GetExtensionForFormat(targetFmt);
-                    string baseName = BuildOutputBaseName(Path.GetFileNameWithoutExtension(inputPath), sequenceIndex, canvas.Width, canvas.Height, opts);
-                    string outPath = EnsureUniqueOutputPath(outDir, baseName, ext, inputPath);
+                    string outPath;
+                    if (!string.IsNullOrEmpty(preReservedOutputPath))
+                    {
+                        outPath = preReservedOutputPath;
+                        if (opts.RenamePattern != null && (opts.RenamePattern.Contains("{width}") || opts.RenamePattern.Contains("{height}")))
+                        {
+                            string realBase = BuildOutputBaseName(Path.GetFileNameWithoutExtension(inputPath), sequenceIndex, canvas.Width, canvas.Height, opts);
+                            string dir = Path.GetDirectoryName(preReservedOutputPath);
+                            string prevName = Path.GetFileNameWithoutExtension(preReservedOutputPath);
+                            // Preserve any collision suffix if ResolveBatchOutputPaths appended _2, _3 etc.
+                            string suffix = "";
+                            string origBase = BuildOutputBaseName(Path.GetFileNameWithoutExtension(inputPath), sequenceIndex, opts.TargetWidth, opts.TargetHeight, opts);
+                            if (prevName.Length > origBase.Length && prevName.StartsWith(origBase, StringComparison.OrdinalIgnoreCase))
+                                suffix = prevName.Substring(origBase.Length);
+                            outPath = EnsureUniqueOutputPath(dir, realBase + suffix, ext, inputPath);
+                        }
+                    }
+                    else
+                    {
+                        string baseName = BuildOutputBaseName(Path.GetFileNameWithoutExtension(inputPath), sequenceIndex, canvas.Width, canvas.Height, opts);
+                        outPath = EnsureUniqueOutputPath(outDir, baseName, ext, inputPath);
+                    }
 
                     if (targetFmt == OutputFormat.WebP)
                     {
@@ -429,6 +542,13 @@ namespace BatchPix
         {
             int targetW = Math.Max(16, (int)Math.Round(canvas.Width * (Math.Max(3, Math.Min(60, opts.LogoWidthPercent)) / 100.0)));
             int targetH = Math.Max(16, (int)Math.Round(logo.Height * ((double)targetW / Math.Max(1, logo.Width))));
+            int maxH = Math.Max(24, (int)Math.Round(canvas.Height * 0.45));
+            if (targetH > maxH)
+            {
+                targetH = maxH;
+                targetW = Math.Max(16, (int)Math.Round(logo.Width * ((double)targetH / Math.Max(1, logo.Height))));
+            }
+
             float pad = Math.Max(12f, Math.Min(canvas.Width, canvas.Height) * 0.025f);
             float opacity = Math.Max(0.05f, Math.Min(1.0f, opts.LogoOpacityPercent / 100f));
 
@@ -442,15 +562,23 @@ namespace BatchPix
 
                 if (opts.LogoPos == WatermarkPos.DiagonalTiled)
                 {
-                    int stepX = (int)(targetW * 1.9);
-                    int stepY = (int)(targetH * 2.1);
-                    for (int y = (int)pad; y < canvas.Height; y += stepY)
+                    GraphicsState st = g.Save();
+                    g.TranslateTransform(canvas.Width * 0.5f, canvas.Height * 0.5f);
+                    g.RotateTransform(-22f);
+                    int stepX = Math.Max(targetW + 24, (int)(targetW * 1.9));
+                    int stepY = Math.Max(targetH + 24, (int)(targetH * 2.1));
+                    int span = (int)Math.Ceiling(Math.Sqrt(canvas.Width * canvas.Width + canvas.Height * canvas.Height));
+                    int row = 0;
+                    for (int y = -span; y <= span; y += stepY)
                     {
-                        for (int x = (int)pad; x < canvas.Width; x += stepX)
+                        int xOff = (row % 2 == 1) ? (stepX / 2) : 0;
+                        for (int x = -span + xOff; x <= span; x += stepX)
                         {
                             g.DrawImage(logo, new Rectangle(x, y, targetW, targetH), 0, 0, logo.Width, logo.Height, GraphicsUnit.Pixel, ia);
                         }
+                        row++;
                     }
+                    g.Restore(st);
                     return;
                 }
 
@@ -559,7 +687,7 @@ namespace BatchPix
             {
                 foreach (PropertyItem pi in src.PropertyItems)
                 {
-                    if (pi.Id == 0x0112) continue;
+                    if (pi.Id == 0x0112 || pi.Id == 0x501B) continue;
                     try { dst.SetPropertyItem(pi); } catch { }
                 }
             }

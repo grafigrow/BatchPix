@@ -24,6 +24,7 @@ namespace BatchPix
         private AppSettings settings;
         private string settingsPath;
         private bool isRunningBatch = false;
+        private volatile bool isClosing = false;
         private string lastOutputFolder = "";
 
         private Panel tabBar;
@@ -211,9 +212,9 @@ namespace BatchPix
             host.BringToFront();
 
             panelQueue = new Panel { Dock = DockStyle.Fill, BackColor = BgDark };
-            panelResize = new Panel { Dock = DockStyle.Fill, BackColor = BgDark };
-            panelWatermark = new Panel { Dock = DockStyle.Fill, BackColor = BgDark };
-            panelSettings = new Panel { Dock = DockStyle.Fill, BackColor = BgDark };
+            panelResize = new Panel { Dock = DockStyle.Fill, BackColor = BgDark, AutoScroll = true };
+            panelWatermark = new Panel { Dock = DockStyle.Fill, BackColor = BgDark, AutoScroll = true };
+            panelSettings = new Panel { Dock = DockStyle.Fill, BackColor = BgDark, AutoScroll = true };
             host.Controls.AddRange(new Control[] { panelQueue, panelResize, panelWatermark, panelSettings });
 
             BuildQueueTab();
@@ -304,6 +305,12 @@ namespace BatchPix
             lvQueue.Columns.Add("Dimensions", S(125));
             lvQueue.Columns.Add("Output & Savings", S(185));
             lvQueue.Columns.Add("Status", S(160));
+            try
+            {
+                PropertyInfo dbProp = typeof(Control).GetProperty("DoubleBuffered", BindingFlags.Instance | BindingFlags.NonPublic);
+                if (dbProp != null) dbProp.SetValue(lvQueue, true, null);
+            }
+            catch { }
             panelQueue.Controls.Add(lvQueue);
             lvQueue.BringToFront();
         }
@@ -501,17 +508,27 @@ namespace BatchPix
             }
         }
 
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            isClosing = true;
+            base.OnFormClosing(e);
+        }
+
         private void UpdateBadgeState()
         {
             if (ProLicense.IsStoreEdition)
             {
                 lblHeaderBadge.Text = "MICROSOFT STORE EDITION";
                 lblHeaderBadge.ForeColor = Emerald;
+                Text = "BatchPix: Bulk Image Resizer & Compressor by GrafiGrow";
             }
             else
             {
                 lblHeaderBadge.Text = settings.HasProAccess ? "PRO UNLOCKED" : "FREE EDITION (25/BATCH)";
                 lblHeaderBadge.ForeColor = settings.HasProAccess ? Emerald : Amber;
+                Text = settings.HasProAccess
+                    ? "BatchPix Pro: Bulk Image Resizer, WebP & Watermarker"
+                    : "BatchPix: Bulk Image Resizer & Compressor (Free + Pro)";
             }
         }
 
@@ -553,6 +570,20 @@ namespace BatchPix
             b.Font = new Font("Segoe UI", 9.5f, active ? FontStyle.Bold : FontStyle.Regular);
         }
 
+        private static void CollectFolderImages(string dir, List<string> acc)
+        {
+            try
+            {
+                if (string.Equals(Path.GetFileName(dir.TrimEnd('\\', '/')), "BatchPix_Out", StringComparison.OrdinalIgnoreCase))
+                    return;
+                foreach (string f in Directory.GetFiles(dir))
+                    if (ImageEngine.IsSupportedImageFile(f)) acc.Add(f);
+                foreach (string sub in Directory.GetDirectories(dir))
+                    CollectFolderImages(sub, acc);
+            }
+            catch { }
+        }
+
         private void OnFilesDropped(object sender, DragEventArgs e)
         {
             string[] dropped = e.Data.GetData(DataFormats.FileDrop) as string[];
@@ -562,8 +593,7 @@ namespace BatchPix
             {
                 if (Directory.Exists(p))
                 {
-                    foreach (string f in Directory.GetFiles(p, "*.*", SearchOption.AllDirectories))
-                        if (ImageEngine.IsSupportedImageFile(f)) files.Add(f);
+                    CollectFolderImages(p, files);
                 }
                 else if (ImageEngine.IsSupportedImageFile(p))
                 {
@@ -612,12 +642,7 @@ namespace BatchPix
                 if (!File.Exists(p) || existing.Contains(p)) continue;
                 existing.Add(p);
                 FileInfo fi = new FileInfo(p);
-                string dim = "-";
-                try
-                {
-                    using (Bitmap b = ImageEngine.LoadBitmapAny(p, false)) dim = b.Width + " × " + b.Height;
-                }
-                catch { }
+                string dim = ImageEngine.GetImageDimensionsFast(p);
 
                 ListViewItem item = new ListViewItem((lvQueue.Items.Count + 1).ToString());
                 item.SubItems.Add(fi.Name);
@@ -686,6 +711,17 @@ namespace BatchPix
             }
 
             BatchJobOptions opts = CollectJobOptions();
+            if (rbCustomOut.Checked && string.IsNullOrEmpty(opts.OutputFolder))
+            {
+                MessageBox.Show(this, "Please select a custom output folder or switch back to 'BatchPix_Out' subfolder.", "BatchPix", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            if (opts.EnableLogoWatermark && (string.IsNullOrEmpty(opts.LogoPath) || !File.Exists(opts.LogoPath)))
+            {
+                SwitchTab(2);
+                MessageBox.Show(this, "PNG Logo Watermark is enabled, but the logo file was not found. Please browse to a valid PNG file.", "BatchPix", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
             if (!pro && (opts.EnableTextWatermark || opts.EnableLogoWatermark || opts.RenamePattern != "{name}"))
             {
                 SwitchTab(3);
@@ -699,6 +735,7 @@ namespace BatchPix
                 inputs.Add(lvQueue.Items[i].Tag as string);
                 lvQueue.Items[i].SubItems[5].Text = "Processing...";
             }
+            List<string> preResolvedOutputs = ImageEngine.ResolveBatchOutputPaths(inputs, opts);
 
             isRunningBatch = true;
             btnProcessBatch.Enabled = false;
@@ -714,6 +751,7 @@ namespace BatchPix
 
                 Action<int> workItem = idx =>
                 {
+                    if (isClosing) return;
                     Bitmap logo = null;
                     try
                     {
@@ -721,7 +759,7 @@ namespace BatchPix
                         {
                             logo = ImageEngine.LoadBitmapAny(opts.LogoPath, false);
                         }
-                        ImageProcessResult r = ImageEngine.ProcessSingleImage(inputs[idx], idx, opts, logo);
+                        ImageProcessResult r = ImageEngine.ProcessSingleImage(inputs[idx], idx, opts, logo, preResolvedOutputs[idx]);
                         double pctSaved = r.OriginalBytes > 0 ? (1.0 - ((double)r.OutputBytes / r.OriginalBytes)) * 100.0 : 0.0;
                         string savText = pctSaved >= 0
                             ? string.Format("{0} (-{1:0}%)", ImageEngine.FormatBytes(r.OutputBytes), pctSaved)
@@ -735,23 +773,37 @@ namespace BatchPix
                             lastOutputFolder = Path.GetDirectoryName(r.OutputPath);
                         }
 
-                        BeginInvoke((Action)(() =>
+                        if (!isClosing && !IsDisposed && IsHandleCreated)
                         {
-                            if (idx < lvQueue.Items.Count)
+                            try
                             {
-                                lvQueue.Items[idx].SubItems[3].Text = r.OutW + " × " + r.OutH;
-                                lvQueue.Items[idx].SubItems[4].Text = savText;
-                                lvQueue.Items[idx].SubItems[5].Text = "Done (" + Path.GetExtension(r.OutputPath).ToUpperInvariant().TrimStart('.') + ")";
+                                BeginInvoke((Action)(() =>
+                                {
+                                    if (!isClosing && idx < lvQueue.Items.Count)
+                                    {
+                                        lvQueue.Items[idx].SubItems[3].Text = r.OutW + " × " + r.OutH;
+                                        lvQueue.Items[idx].SubItems[4].Text = savText;
+                                        lvQueue.Items[idx].SubItems[5].Text = "Done (" + Path.GetExtension(r.OutputPath).ToUpperInvariant().TrimStart('.') + ")";
+                                    }
+                                }));
                             }
-                        }));
+                            catch { }
+                        }
                     }
                     catch (Exception ex)
                     {
-                        BeginInvoke((Action)(() =>
+                        if (!isClosing && !IsDisposed && IsHandleCreated)
                         {
-                            if (idx < lvQueue.Items.Count)
-                                lvQueue.Items[idx].SubItems[5].Text = "Err: " + ex.Message;
-                        }));
+                            try
+                            {
+                                BeginInvoke((Action)(() =>
+                                {
+                                    if (!isClosing && idx < lvQueue.Items.Count)
+                                        lvQueue.Items[idx].SubItems[5].Text = "Err: " + ex.Message;
+                                }));
+                            }
+                            catch { }
+                        }
                     }
                     finally
                     {
@@ -768,14 +820,22 @@ namespace BatchPix
                     for (int i = 0; i < inputs.Count; i++) workItem(i);
                 }
 
-                BeginInvoke((Action)(() =>
+                if (!isClosing && !IsDisposed && IsHandleCreated)
                 {
-                    isRunningBatch = false;
-                    btnProcessBatch.Enabled = true;
-                    long saved = Math.Max(0L, totalOrig - totalOut);
-                    double pct = totalOrig > 0 ? (saved * 100.0 / totalOrig) : 0.0;
-                    lblStatus.Text = string.Format("Completed {0}/{1} images · Total saved: {2} ({3:0.0}% reduction)!", okCount, inputs.Count, ImageEngine.FormatBytes(saved), pct);
-                }));
+                    try
+                    {
+                        BeginInvoke((Action)(() =>
+                        {
+                            if (isClosing) return;
+                            isRunningBatch = false;
+                            btnProcessBatch.Enabled = true;
+                            long saved = Math.Max(0L, totalOrig - totalOut);
+                            double pct = totalOrig > 0 ? (saved * 100.0 / totalOrig) : 0.0;
+                            lblStatus.Text = string.Format("Completed {0}/{1} images · Total saved: {2} ({3:0.0}% reduction)!", okCount, inputs.Count, ImageEngine.FormatBytes(saved), pct);
+                        }));
+                    }
+                    catch { }
+                }
             }) { IsBackground = true }.Start();
         }
 

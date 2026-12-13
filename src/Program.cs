@@ -144,15 +144,89 @@ namespace BatchPix
                 ImageProcessResult rJpg = ImageEngine.ProcessSingleImage(rWebp.OutputPath, 0, cropOpts, null);
                 bool webpDecodeAndCropOk = File.Exists(rJpg.OutputPath) && rJpg.OutW == 500 && rJpg.OutH == 500;
 
-                // 3. Pro License HMAC sign & verify
+                // 3. Diagonal Logo Watermark + Parallel Collision Resolution + EXIF Orient/Strip + Fast Dimensions + Settings Clamp
+                string exifSrc = Path.Combine(tmpDir, "Orient.jpg");
+                string collideA = Path.Combine(tmpDir, "Shot.png");
+                string collideB = Path.Combine(tmpDir, "Shot.jpg");
+                File.Copy(srcPng, collideA);
+                using (Bitmap bExif = new Bitmap(400, 200, PixelFormat.Format24bppRgb))
+                using (Bitmap bSeed = new Bitmap(400, 200, PixelFormat.Format24bppRgb))
+                {
+                    bSeed.Save(exifSrc, ImageFormat.Jpeg);
+                    bExif.Save(collideB, ImageFormat.Jpeg);
+                }
+                // Inject EXIF Orientation=6 (Rotate90 -> should become 200x400) and EXIF ImageDescription (0x010E)
+                using (Image rawEx = Image.FromFile(exifSrc))
+                using (Bitmap modEx = new Bitmap(rawEx))
+                {
+                    PropertyItem piOrient = rawEx.PropertyItems.Length > 0 ? rawEx.PropertyItems[0] : null;
+                    if (piOrient == null)
+                    {
+                        piOrient = (PropertyItem)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(PropertyItem));
+                    }
+                    piOrient.Id = 0x0112;
+                    piOrient.Type = 3;
+                    piOrient.Len = 2;
+                    piOrient.Value = new byte[] { 6, 0 };
+                    modEx.SetPropertyItem(piOrient);
+
+                    PropertyItem piDesc = (PropertyItem)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(PropertyItem));
+                    piDesc.Id = 0x010E;
+                    piDesc.Type = 2;
+                    byte[] descBytes = System.Text.Encoding.ASCII.GetBytes("GPS_SECRET\0");
+                    piDesc.Len = descBytes.Length;
+                    piDesc.Value = descBytes;
+                    modEx.SetPropertyItem(piDesc);
+
+                    modEx.Save(Path.Combine(tmpDir, "OrientReal.jpg"), ImageFormat.Jpeg);
+                }
+
+                string orientReal = Path.Combine(tmpDir, "OrientReal.jpg");
+                string fastDim = ImageEngine.GetImageDimensionsFast(orientReal);
+                BatchJobOptions exifOpts = new BatchJobOptions
+                {
+                    Resize = ResizeMode.Original,
+                    Format = OutputFormat.Jpeg,
+                    Quality = 85,
+                    AutoOrient = true,
+                    StripExifMetadata = true,
+                    OutputFolder = Path.Combine(tmpDir, "out_exif")
+                };
+                ImageProcessResult rExif = ImageEngine.ProcessSingleImage(orientReal, 0, exifOpts, null);
+                int outExifPropCount = 0;
+                using (Image checkExif = Image.FromFile(rExif.OutputPath))
+                {
+                    outExifPropCount = Array.IndexOf(checkExif.PropertyIdList, 0x010E) >= 0 ? 1 : 0;
+                }
+                bool exifStripAndOrientOk = (fastDim == "200 × 400") && rExif.OutW == 200 && rExif.OutH == 400 && outExifPropCount == 0;
+
+                BatchJobOptions colOpts = new BatchJobOptions
+                {
+                    Format = OutputFormat.WebP,
+                    Quality = 80,
+                    EnableLogoWatermark = true,
+                    LogoPos = WatermarkPos.DiagonalTiled,
+                    OutputFolder = Path.Combine(tmpDir, "out_collide")
+                };
+                var colPaths = ImageEngine.ResolveBatchOutputPaths(new[] { collideA, collideB }, colOpts);
+                bool collideUniqueOk = colPaths.Count == 2 && !string.Equals(colPaths[0], colPaths[1], StringComparison.OrdinalIgnoreCase);
+
+                string badIni = Path.Combine(tmpDir, "bad.ini");
+                File.WriteAllText(badIni, "DefaultQuality=999\n");
+                AppSettings clampedSettings = SettingsStore.Load(badIni);
+                bool settingsClampOk = clampedSettings.DefaultQuality == 100;
+
+                // 4. Pro License HMAC sign & verify
                 string key = ProLicense.GenerateKey("gumroad-001");
                 bool licOk = ProLicense.VerifyKey(key) && !ProLicense.VerifyKey("BPPRO-0000-1111-BADTAG");
 
                 Console.WriteLine("SELFTEST webp_resize_watermark_rename=" + webpWriteOk + " (" + rWebp.OutputBytes + " B)");
                 Console.WriteLine("SELFTEST webp_decode_and_crop_jpeg=" + webpDecodeAndCropOk + " (" + rJpg.OutW + "x" + rJpg.OutH + ")");
+                Console.WriteLine("SELFTEST exif_orient_strip_fastdim=" + exifStripAndOrientOk + " (dim=" + fastDim + ", out=" + rExif.OutW + "x" + rExif.OutH + ")");
+                Console.WriteLine("SELFTEST collision_guard_and_clamp=" + (collideUniqueOk && settingsClampOk));
                 Console.WriteLine("SELFTEST pro_license_hmac=" + licOk);
 
-                bool pass = webpWriteOk && webpDecodeAndCropOk && licOk;
+                bool pass = webpWriteOk && webpDecodeAndCropOk && exifStripAndOrientOk && collideUniqueOk && settingsClampOk && licOk;
                 Console.WriteLine("SELFTEST verdict=" + (pass ? "PASS" : "FAIL"));
                 return pass ? 0 : 1;
             }
